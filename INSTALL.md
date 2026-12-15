@@ -46,6 +46,7 @@ factory/bin/route
 factory/bin/dashboard
 factory/dashboard.html
 docker-compose.yml
+requirements.txt
 ```
 
 ```bash
