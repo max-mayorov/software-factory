@@ -197,7 +197,10 @@ def find(arg):
         if not matches:
             die(f"no job for issue #{arg}")
         return matches[0]
-    return jobstore.get(db(), arg) or die(f"no job {arg}")
+    job = jobstore.get(db(), arg)
+    if job is None:
+        die(f"no job {arg}")
+    return job
 
 
 def resolve(arg):
