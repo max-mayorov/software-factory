@@ -1,5 +1,10 @@
 # Software Factory for Claude Code (v2)
 
+> Based on [zazencodes/zazencodes-season-3 `src/software-factory-claude-code-v2`](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2)
+> by ZazenCodes (GPLv3). Changes in this repo: intake runs on Opus 5.5 at high
+> effort, and GitHub is reached through the REST API only (`gh api`), so the
+> factory also runs where GitHub's GraphQL API isn't available.
+
 A software factory that works through your GitHub issues. Label an issue
 `factory`, run `/factory run`, and agents decide whether it's worth building,
 write a spec, build it, test it with your own checks, review it, and open a
@@ -13,7 +18,7 @@ Open Claude Code in your project and paste:
 ```text
 Install this software factory in this project from the reference repository:
 
-https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2
+https://github.com/max-mayorov/software-factory
 ```
 
 Your agent reads [`INSTALL.md`](INSTALL.md), copies the skill, agents, scripts
@@ -30,7 +35,7 @@ You need Claude Code 2.1.257 or later, `python3`, and an authenticated
 issues labeled `factory`
         │
         ▼
-intake (fable) ── NEEDS-INFO → asks the author on the issue, waits for a reply
+intake (opus, high effort) ── NEEDS-INFO → asks the author on the issue, waits for a reply
         │         REJECT     → says why on the issue, removes the label
         ▼ ACCEPT, maybe rescoped; rates risk + surfaces
 route (script)    picks reviewers and models from config.json
@@ -43,7 +48,7 @@ gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing
         ▼ PASS       │
 reviewers ─CHANGES───┘  code (haiku | sonnet), + ux & ui on UI changes, + security
         ▼ all PASS
-approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
+approver (opus) ── APPROVE  → sync with main, gate again, the REST merge API
                 └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
 ```
 
@@ -87,7 +92,7 @@ you a copy when you [sign up to my newsletter](https://zazencodes.com/newsletter
 .claude/
   skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
   agents/
-    intake.md                 fable    worth building? at what scope? risk + surfaces
+    intake.md                 opus/hi  worth building? at what scope? risk + surfaces
     spec-writer.md            opus     spec.md
     builder.md                opus     code, commits, the PR, build.md
     reviewer-code.md          routed   correctness, simplicity, tests
@@ -108,7 +113,7 @@ DESIGN.md                     how it works and why
 ```
 
 [`DESIGN.md`](DESIGN.md) explains each decision and lists what changed from
-[v1](../software-factory-claude-code).
+[v1](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code).
 
 ## Dashboard
 
@@ -145,13 +150,12 @@ They come from a test run on a small private calculator repo, with
 
 - It opens and merges real PRs and runs on your Claude plan. Start with
   `concurrency: 1` and read every PR until you trust it.
-- Intake runs on Fable once per issue. Depending on your plan, Fable can bill
-  to usage credits rather than your plan's included usage.
+- Intake runs once per issue on Opus 5.5 at high effort.
 - Only issues labeled `factory` run, and only people with triage or write
   access can add labels. Issue text reaches the agents as quoted data, never
   as their instructions.
 - The factory pushes only `factory/*` branches, merges only through
-  `gh pr merge`, and never deploys.
+  GitHub's REST merge API, and never deploys.
 
 ## More from ZazenCodes
 

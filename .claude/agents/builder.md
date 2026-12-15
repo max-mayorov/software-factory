@@ -88,10 +88,14 @@ command you ran and its result, or what the page showed.
   --porcelain` should print nothing when you finish.
 - Push with `git push -u origin <branch>`. Push only the job branch, never
   anything else.
-- If the branch has no PR yet (`gh pr view <branch>` fails), open it as a draft:
-  `gh pr create --draft --base <base> --head <branch> --title "<spec title>" --body "Closes #<issue>"`
-  followed by a blank line and your Summary. Once it exists, just push; the PR
-  updates itself. Never mark the PR ready and never merge it.
+- Use only GitHub's REST API (`gh api`), never `gh pr ...` commands. If the
+  branch has no open PR yet (this prints `0`:
+  `gh api "repos/{owner}/{repo}/pulls?state=open&head={owner}:<branch>" --jq length`),
+  write the body (`Closes #<issue>`, a blank line, your Summary) to a file
+  outside the worktree and open the PR as a draft:
+  `gh api repos/{owner}/{repo}/pulls -f title="<spec title>" -f head=<branch> -f base=<base> -F draft=true -F body=@<body file>`.
+  Once it exists, just push; the PR updates itself. Never mark the PR ready and
+  never merge it.
 
 ## Write build.md
 

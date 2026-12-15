@@ -1,0 +1,4 @@
+/factory/jobs/
+/.worktrees/
+.venv/
+__pycache__/

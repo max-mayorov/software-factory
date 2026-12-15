@@ -28,6 +28,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote as quote_url
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -80,8 +81,50 @@ def gh(*args):
     return run(["gh", *args]).stdout
 
 
-def gh_json(*args):
-    return json.loads(gh(*args))
+# GitHub goes through the REST API only (`gh api`), never gh's GraphQL-backed
+# commands (`gh issue view`, `gh pr merge`, ...), so the factory also runs where
+# GraphQL is unavailable. `{owner}/{repo}` is filled in by gh from the git remote.
+REPO_PATH = "repos/{owner}/{repo}"
+
+
+def api(path, method="GET", body=None, check=True):
+    """Call the GitHub REST API. Returns the parsed JSON (or None for an empty reply)."""
+    cmd = ["gh", "api", "--method", method, "-H", "Accept: application/vnd.github+json", path]
+    if body is not None:
+        cmd += ["--input", "-"]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True,
+                         input=json.dumps(body) if body is not None else None)
+    if res.returncode != 0:
+        if not check:
+            return None
+        raise Refused(f"`gh api --method {method} {path}` failed: {(res.stderr or res.stdout).strip()}")
+    return json.loads(res.stdout) if res.stdout.strip() else None
+
+
+def api_pages(path):
+    """Every item of a paginated REST list."""
+    sep = "&" if "?" in path else "?"
+    items, page = [], 1
+    while True:
+        batch = api(f"{path}{sep}per_page=100&page={page}")
+        items += batch
+        if len(batch) < 100:
+            return items
+        page += 1
+
+
+def pull(number):
+    return api(f"{REPO_PATH}/pulls/{number}")
+
+
+def pr_ready(number):
+    """Mark a draft PR ready for review. REST has no endpoint for this: try gh's
+    command first, then the Claude Code cloud sessions' REST route."""
+    if not pull(number)["draft"]:
+        return
+    if run(["gh", "pr", "ready", str(number)], check=False).returncode == 0:
+        return
+    api(f"{REPO_PATH}/pulls/{number}/ccr/ready_for_review", method="POST")
 
 
 _operator = None
@@ -186,8 +229,17 @@ def quote(text):
 
 
 def fetch_issue(number):
-    return gh_json("issue", "view", str(number), "--json",
-                   "number,title,body,author,labels,state,url,comments")
+    """The issue in the shape the rest of this script reads (gh's --json names)."""
+    i = api(f"{REPO_PATH}/issues/{number}")
+    comments = api_pages(f"{REPO_PATH}/issues/{number}/comments")
+    return {
+        "number": i["number"], "title": i["title"], "body": i["body"] or "",
+        "author": {"login": i["user"]["login"]},
+        "labels": [{"name": l["name"]} for l in i["labels"]],
+        "state": i["state"].upper(), "url": i["html_url"],
+        "comments": [{"author": {"login": c["user"]["login"]}, "body": c["body"] or "",
+                      "createdAt": c["created_at"]} for c in comments],
+    }
 
 
 def write_issue_md(job):
@@ -231,16 +283,16 @@ def replied_since_question(issue):
 
 
 def comment(kind, number, body):
-    gh(kind, "comment", str(number), "--body", f"{MARKER}\n{body}")
+    # Issues and PRs share one number space and one comments endpoint.
+    api(f"{REPO_PATH}/issues/{number}/comments", method="POST", body={"body": f"{MARKER}\n{body}"})
 
 
 def label(kind, number, add=None, remove=None):
-    args = [kind, "edit", str(number)]
     if add:
-        args += ["--add-label", add]
-    if remove:
-        args += ["--remove-label", remove]
-    gh(*args)
+        api(f"{REPO_PATH}/issues/{number}/labels", method="POST", body={"labels": add.split(",")})
+    for name in (remove.split(",") if remove else []):
+        # Removing a label the issue doesn't have is a 404; that's fine.
+        api(f"{REPO_PATH}/issues/{number}/labels/{quote_url(name, safe='')}", method="DELETE", check=False)
 
 
 # ---- Cost from Claude Code transcripts -------------------------------------
@@ -345,8 +397,14 @@ def git(job, *args, check=True):
     return run(["git", *args], cwd=job["worktree"], check=check)
 
 
+def open_prs(branch):
+    owner = api(REPO_PATH)["owner"]["login"]
+    return api(f"{REPO_PATH}/pulls?state=open&head={quote_url(owner)}:{quote_url(branch, safe='')}")
+
+
 def pr_state(job):
-    return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
+    pr = pull(job["pr"])
+    return "MERGED" if pr["merged"] else pr["state"].upper()
 
 
 def check_reviews_done(job):
@@ -384,7 +442,7 @@ def advance(job, stage):
         waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
         label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting}")
         if job["pr"]:
-            gh("pr", "close", str(job["pr"]))
+            api(f"{REPO_PATH}/pulls/{job['pr']}", method="PATCH", body={"state": "closed"})
             run(["git", "push", "origin", "--delete", job["branch"]], check=False)
 
     elif old == "intake":
@@ -429,9 +487,9 @@ def advance(job, stage):
         remote = res.stdout.strip() if res.returncode == 0 else ""
         require(head == remote, f"{job['branch']} isn't pushed: local {head[:7]}, origin {remote[:7] or 'missing'}")
         if not job["pr"]:
-            prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
+            prs = open_prs(job["branch"])
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
-            job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+            job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["html_url"]
 
     elif old == "build":  # → needs-human
         status = first_line(d / "build.md")
@@ -490,8 +548,7 @@ def advance(job, stage):
     if stage == "needs-human":
         body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
         if job["pr"]:
-            if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-                gh("pr", "ready", str(job["pr"]))
+            pr_ready(job["pr"])
             comment("pr", job["pr"], body)
         else:
             comment("issue", job["issue"], body)
@@ -553,8 +610,9 @@ def cmd_queue():
     for j in jobs.values():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
-    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
-                     "--limit", "200", "--json", "number,title")
+    # The issues endpoint lists PRs too; keep only issues.
+    issues = [i for i in api_pages(f"{REPO_PATH}/issues?state=open&labels={quote_url(LABELS['queue'], safe='')}")
+              if "pull_request" not in i]
     open_numbers = {i["number"] for i in issues}
     running_rows, replied_rows, new_rows, other_rows = [], [], [], []
     for issue in sorted(issues, key=lambda i: i["number"]):
@@ -619,9 +677,9 @@ def cmd_merge(job):
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
     try:
         git(job, "push", "origin", job["branch"])
-        if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-            gh("pr", "ready", str(job["pr"]))
-        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+        pr_ready(job["pr"])
+        api(f"{REPO_PATH}/pulls/{job['pr']}/merge", method="PUT",
+            body={"merge_method": CONFIG["merge_method"]})
     except Refused as e:
         return fail(f"The merge failed:\n\n```\n{e}\n```")
     # GitHub may already have deleted the branch on merge.

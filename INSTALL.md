@@ -5,7 +5,7 @@ what's generic, adapt what's repo-specific, verify it, and report. Work in the
 project's root. Don't clone this repository.
 
 The source is the folder the user pointed you at. On GitHub, read files from
-`https://raw.githubusercontent.com/zazencodes/zazencodes-season-3/main/src/software-factory-claude-code-v2/<path>`.
+`https://raw.githubusercontent.com/max-mayorov/software-factory/main/<path>`.
 
 ## 0. Check the project
 
@@ -13,9 +13,9 @@ Stop and tell the user if any of these fail:
 
 - It's a git repo with an `origin` on GitHub, and `gh auth status` shows a user
   who can push to it and manage its labels.
-- Its default branch (`gh repo view --json defaultBranchRef`) exists on
-  `origin`.
-- `claude --version` is 2.1.257 or later (the intake agent runs on Fable).
+- Its default branch (`gh api repos/{owner}/{repo} --jq .default_branch`)
+  exists on `origin`.
+- `claude --version` is 2.1.257 or later.
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
 - None of the files in step 1 already exist. If one does, show the user the
@@ -44,7 +44,7 @@ factory/dashboard.html
 ```
 
 ```bash
-SRC=https://raw.githubusercontent.com/zazencodes/zazencodes-season-3/main/src/software-factory-claude-code-v2
+SRC=https://raw.githubusercontent.com/max-mayorov/software-factory/main
 for f in <the paths above>; do
   mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
 done
@@ -133,9 +133,9 @@ committed, so ignore only these two paths, never `.claude/` or `factory/`.
 **Labels.** Create them on GitHub:
 
 ```bash
-gh label create factory --color 5319E7 --description "Build this with the software factory"
-gh label create factory:needs-info --color FBCA04 --description "The factory asked the author a question"
-gh label create factory:needs-human --color D93F0B --description "The factory needs a human decision on the PR"
+gh api repos/{owner}/{repo}/labels -f name=factory -f color=5319E7 -f description="Build this with the software factory"
+gh api repos/{owner}/{repo}/labels -f name=factory:needs-info -f color=FBCA04 -f description="The factory asked the author a question"
+gh api repos/{owner}/{repo}/labels -f name=factory:needs-human -f color=D93F0B -f description="The factory needs a human decision on the PR"
 ```
 
 ## 3. Verify
@@ -145,7 +145,7 @@ gh label create factory:needs-human --color D93F0B --description "The factory ne
    script (not the project) or tell the user what's broken.
 2. `factory/bin/job queue` runs without an error.
 3. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
-   `description`, `tools`, `model`, and `hooks` on the builder. Claude Code
+   `description`, `tools`, `model`, `effort` on intake, and `hooks` on the builder. Claude Code
    ignores unknown keys without a warning, so a typo silently changes behaviour.
 4. `python3 -m json.tool factory/config.json` succeeds.
 5. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
@@ -166,7 +166,6 @@ Then tell the user, in a few lines:
 - Every job ends as a PR. The approver merges what it approves; the rest wait
   labeled `factory:needs-human`. Approve one by merging it on GitHub, or tell
   the factory what to change with `/factory <anything>`.
-- Intake runs on Fable, once per issue. Depending on their plan, Fable can
-  bill to usage credits rather than the plan's included usage.
+- Intake runs on Opus 5.5 at high effort, once per issue.
 - To start carefully, set `concurrency` to 1 in `factory/config.json` and read
   every PR until they trust it.
