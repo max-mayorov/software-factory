@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Serve the factory dashboard on 127.0.0.1.
+
+Usage: dashboard [--port N]      (default port 8000)
+
+  /                 redirects to /dashboard.html
+  /dashboard.html   factory/dashboard.html
+  /api/jobs         every job's state as a JSON array, sorted by id (no locks)
+  /jobs/...         the agents' files under factory/jobs/, with directory listings
+
+Everything else is a 404.
+"""
+
+import argparse
+import json
+import sys
+from functools import partial
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jobstore
+
+FACTORY = Path(__file__).resolve().parents[1]
+JOBS = FACTORY / "jobs"
+HOST = "127.0.0.1"
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        self.route(head=False)
+
+    def do_HEAD(self):
+        self.route(head=True)
+
+    def route(self, head):
+        path = urlsplit(self.path).path
+        if path == "/":
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/dashboard.html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/dashboard.html":
+            self.send_bytes(HTTPStatus.OK, "text/html; charset=utf-8",
+                            (FACTORY / "dashboard.html").read_bytes(), head)
+        elif path == "/api/jobs":
+            self.api_jobs(head)
+        elif path == "/jobs" or path.startswith("/jobs/"):
+            if not self.inside_jobs():
+                self.send_error(HTTPStatus.NOT_FOUND)
+            elif head:
+                super().do_HEAD()
+            else:
+                super().do_GET()
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
+
+    def inside_jobs(self):
+        """The request maps to factory/jobs/ or something under it, after `..`,
+        percent-decoding and symlinks are resolved."""
+        target = Path(self.translate_path(self.path)).resolve()
+        root = JOBS.resolve()
+        return target == root or root in target.parents
+
+    def api_jobs(self, head):
+        try:
+            conn = jobstore.connect()
+            try:
+                jobs = jobstore.all_jobs(conn)
+            finally:
+                conn.close()
+        except jobstore.StoreError as e:
+            self.send_bytes(HTTPStatus.INTERNAL_SERVER_ERROR, "text/plain; charset=utf-8",
+                            f"{e}\n".encode(), head)
+            return
+        self.send_bytes(HTTPStatus.OK, "application/json", json.dumps(jobs).encode(), head)
+
+    def send_bytes(self, status, content_type, body, head):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="dashboard", description="Serve the factory dashboard on 127.0.0.1.")
+    parser.add_argument("--port", type=int, default=8000)
+    port = parser.parse_args(argv).port
+    try:
+        server = ThreadingHTTPServer((HOST, port), partial(Handler, directory=str(FACTORY)))
+    except OSError as e:
+        print(f"dashboard: can't listen on {HOST}:{port}: {e.strerror}", file=sys.stderr)
+        sys.exit(1)
+    print(f"dashboard: http://localhost:{port}/dashboard.html", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
