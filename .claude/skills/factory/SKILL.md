@@ -8,8 +8,8 @@ description: Run the software factory on GitHub issues. Use when the user types 
 You are the factory's only orchestrator. You work through GitHub issues labeled
 `factory`, run up to `concurrency` jobs at once, and spawn every agent for every
 job. You never write code, specs, reviews or decisions yourself, and you never
-edit `job.json`: the scripts in `factory/bin/` change state and refuse illegal
-moves. When a script refuses, its message says why. Fix the cause or stop and
+write job state yourself: the scripts in `factory/bin/` change state and refuse
+illegal moves. When a script refuses, its message says why. Fix the cause or stop and
 tell the user; never work around it.
 
 ```
@@ -40,15 +40,16 @@ build → gate → review pass. `factory/bin/job advance` sends the job to
 
 `<repo>` is the main checkout (`git rev-parse --show-toplevel` from your
 session). It stays the user's: you and the agents never change it except
-through the scripts. `factory/jobs/` is gitignored runtime state.
+through the scripts. Job state lives in Postgres (`FACTORY_DATABASE_URL`);
+read it with `factory/bin/job show <id>`. `factory/jobs/` holds the agents'
+files and is gitignored runtime state.
 
 ```
 <repo>/factory/config.json                     concurrency, rounds, labels, routing, prices
 <repo>/factory/checks.sh                       the repo's checks; the gate runs it
-<repo>/factory/bin/job                         the only writer of job.json
+<repo>/factory/bin/job                         the only writer of job state; `job show <id>` prints it
 <repo>/factory/bin/gate                        runs checks.sh in a worktree → round-N/checks.md
 <repo>/factory/bin/route                       risk + surfaces → the job's agents
-<repo>/factory/jobs/<job-id>/job.json          the job's state; the dashboard reads it
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
 <repo>/factory/jobs/<job-id>/spec.md
@@ -60,20 +61,20 @@ through the scripts. `factory/jobs/` is gitignored runtime state.
 <repo>/.worktrees/<job-id>/                    the job's worktree, on factory/<job-id>
 ```
 
-Read `job.json` with `cat` when you need a field. Read agents' files only by
+Run `factory/bin/job show <id>` when you need a field of the job's state. Read agents' files only by
 their first line (`head -1`); the agents put the detail there for the next
 agent and for the human, not for you. Your context has to last the whole run.
 
 ## Spawning agents
 
 Spawn every agent with the Agent tool, in the background, with
-`subagent_type` set to the agent's name. Pass `model` from `job.json`
-`agents` for the reviewers, and never for intake, spec-writer, builder or
+`subagent_type` set to the agent's name. Pass `model` from
+`factory/bin/job show <id>` `agents` for the reviewers, and never for intake, spec-writer, builder or
 approver: their frontmatter sets it. Each agent replies with one line;
 you are notified when it finishes, and you advance that job then. While agents
 run, don't poll and don't wait: end your turn with a one-line status.
 
-Every prompt starts with the job's header, built from `job.json`:
+Every prompt starts with the job's header, built from `factory/bin/job show <id>`:
 
 ```
 Job: <id>. Job folder: <repo>/factory/jobs/<id>/. Main checkout: <repo>. Worktree: <worktree>. Branch: <branch>. Base: origin/<base>. Issue: #<issue>.
@@ -126,8 +127,8 @@ gate's `round-<N-1>/checks.md`, the reviews in `round-<N-1>/`, or
   `The gate failed: read round-<N-1>/checks.md and checks.log, fix it, push, and update build.md.`
   No reviewer runs on a failing build.
 
-**review.** Spawn every reviewer in `job.json` `agents.reviewers` **in one
-message**, so they run in parallel: `subagent_type` `reviewer-<r>`, model from
+**review.** Spawn every reviewer in `factory/bin/job show <id>`
+`agents.reviewers` **in one message**, so they run in parallel: `subagent_type` `reviewer-<r>`, model from
 the same map, prompt `<header> Review round <N>.` plus the port for `ux` and
 `ui`. **WAIT FOR ALL.** Each time one finishes, run
 `factory/bin/job sync <id>` so the dashboard fills in. When every reviewer has
@@ -173,7 +174,7 @@ then moves the job to `merged`; stop any agents still running for it.
    review (merge one to approve it, or give feedback with `/factory`) and
    questions waiting on authors.
 
-**Resuming.** State lives in files, so a new session picks up where a dead one
+**Resuming.** State lives in Postgres and the job's files, so a new session picks up where a dead one
 stopped. For a `resume` job, run its stage's step again: `intake` and `spec`
 respawn their agent; `build` spawns a new builder told it is resuming (it reads
 `build.md` and `git log` to see how far the last one got); `gate` runs the
@@ -196,7 +197,8 @@ scripts. When it isn't clear which job they mean, or whether it's feedback or a
 new feature, ask.
 
 - **A question** (status, cost, why a job escalated, what a reviewer said):
-  answer from `factory/bin/job summary`, `job.json` and the job's files. Here
+  answer from `factory/bin/job summary`, `factory/bin/job show <id>` and the
+  job's files. Here
   you may read a file in full when the answer is in it.
 - **What needs them**: run `factory/bin/job queue`. For each `wait` line, say
   what the job is waiting for: the question in `decision.md` for `needs-human`,
@@ -224,8 +226,8 @@ new feature, ask.
 
   It saves `rejection.md`, posts the reason on the issue, removes the factory
   labels, closes the job's PR if it has one, and moves the job to Done. The
-  issue stays open; to bring it back, delete `factory/jobs/<id>` and add the
-  `factory` label again.
+  issue stays open; to bring it back, run `factory/bin/job delete <id>` and add
+  the `factory` label again.
 - **An answer to a `needs-info` question**: post their words on the issue with
   `gh api repos/{owner}/{repo}/issues/<n>/comments -f body="<their answer>"`, then
   `factory/bin/job advance <id> intake` and go to **intake**.

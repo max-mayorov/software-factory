@@ -310,7 +310,12 @@ let openText = null
 
 async function fetchText(url) {
   const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
+  if (!res.ok) {
+    // factory/bin/dashboard explains server errors (e.g. no database) in one plain-text line.
+    const reason = (res.headers.get('Content-Type') || '').startsWith('text/plain')
+      ? (await res.text()).trim().split('\n')[0] : ''
+    throw new Error(reason ? `${url}: ${reason}` : `${url}: HTTP ${res.status}`)
+  }
   return res.text()
 }
 
@@ -440,29 +445,21 @@ async function poll() {
     await render()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
-    status.innerHTML = `<span class="dot"></span>jobs/ · ${new Date().toLocaleTimeString()}`
+    status.innerHTML = `<span class="dot"></span>api/jobs · ${new Date().toLocaleTimeString()}`
   } catch (err) {
     status.className = 'status error'
     status.innerHTML = `<span class="dot"></span>${esc(err.message)}`
   }
 }
 
-// factory/bin/job writes each jobs/<id>/job.json.
+// factory/bin/dashboard serves every job's state from Postgres, sorted by id.
 async function loadJobs() {
-  let listing
-  try { listing = await fetchText('jobs/') } catch { return [] }
-  const doc = new DOMParser().parseFromString(listing, 'text/html')
-  const ids = [...doc.querySelectorAll('a')]
-    .map((a) => decodeURIComponent(a.getAttribute('href')))
-    .filter((h) => h.endsWith('/'))
-    .map((h) => h.slice(0, -1))
-    .sort()
-  return Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`jobs/${id}/job.json`))))
+  return JSON.parse(await fetchText('api/jobs'))
 }
 
 // ---- Drawer --------------------------------------------------------------
 
-// python -m http.server serves an HTML index for directories; read its links.
+// factory/bin/dashboard serves an HTML index for directories, like http.server; read its links.
 async function listFiles(dir) {
   const doc = new DOMParser().parseFromString(await fetchText(dir), 'text/html')
   const hrefs = [...doc.querySelectorAll('a')].map((a) => decodeURIComponent(a.getAttribute('href')))

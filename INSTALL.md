@@ -16,8 +16,10 @@ Stop and tell the user if any of these fail:
 - Its default branch (`gh api repos/{owner}/{repo} --jq .default_branch`)
   exists on `origin`.
 - `claude --version` is 2.1.257 or later.
-- `python3 --version` is 3.10 or later. The scripts use only the standard
-  library.
+- `python3 --version` is 3.10 or later. The scripts use the standard library
+  plus psycopg, for job state in Postgres (step 1).
+- There is a Postgres for job state: Docker with `docker compose` for the
+  bundled one, or a database the user gives you.
 - None of the files in step 1 already exist. If one does, show the user the
   clash and ask before overwriting.
 
@@ -38,9 +40,12 @@ Copy these files to the same paths in the project, unchanged:
 factory/config.json
 factory/checks.sh
 factory/bin/job
+factory/bin/jobstore.py
 factory/bin/gate
 factory/bin/route
+factory/bin/dashboard
 factory/dashboard.html
+docker-compose.yml
 ```
 
 ```bash
@@ -48,8 +53,36 @@ SRC=https://raw.githubusercontent.com/max-mayorov/software-factory/main
 for f in <the paths above>; do
   mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
 done
-chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route
+chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route factory/bin/dashboard
 ```
+
+**Postgres.** Job state is a row per job in Postgres; the agents' files stay in
+`factory/jobs/`. Start the bundled database and point the scripts at it:
+
+```bash
+docker compose up -d
+export FACTORY_DATABASE_URL=postgresql://factory:factory@localhost:5432/factory
+```
+
+Without `FACTORY_DATABASE_URL` the scripts use the standard `PGHOST`, `PGPORT`,
+`PGUSER`, `PGPASSWORD` and `PGDATABASE` variables; with neither, they stop and
+say so. Tell the user to export it in the shell that runs Claude Code, so the
+scripts, the builder's Stop hook and the dashboard all see it. The table is
+created on first use.
+
+Make psycopg importable for the scripts, which run under the `python3` on
+PATH. Either create a venv at the project root, which `factory/bin/jobstore.py`
+finds by itself:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install 'psycopg[binary]>=3.1,<4'
+```
+
+or install `psycopg[binary]>=3.1,<4` into the `python3` on PATH.
+
+If the project already has factory job state in `factory/jobs/*/job.json`,
+load it into the database with `factory/bin/job import`. It adds only the jobs
+that aren't stored yet and leaves the files alone.
 
 Don't copy `README.md`, `DESIGN.md`, `INSTALL.md`, `LICENSE`, `examples/` or
 `docs/`. They describe the reference, not the user's project.
@@ -106,10 +139,11 @@ Then add a short section:
 ## Software factory
 
 `/factory run` builds every open GitHub issue labeled `factory` through
-intake → spec → build → gate → review → approve, one PR per issue. State is in
-`factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server`, then
-open http://localhost:8000/dashboard.html.
+intake → spec → build → gate → review → approve, one PR per issue. Job state
+is in Postgres (`FACTORY_DATABASE_URL`); `factory/bin/job` is its only writer.
+The agents' files are in `factory/jobs/` (gitignored). Checks:
+`factory/checks.sh`. Dashboard: `factory/bin/dashboard`, then open
+http://localhost:8000/dashboard.html.
 
 Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
@@ -123,8 +157,9 @@ read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
 /.worktrees/
 ```
 
-`factory/jobs/` is runtime state (job metadata, specs, reviews, check logs)
-local to the machine running the factory. Each job's worktree is a full
+`factory/jobs/` is runtime state (specs, reviews, check logs) local to the
+machine running the factory. If you created `.venv/` for psycopg and the
+project doesn't ignore it yet, add `/.venv/` too. Each job's worktree is a full
 checkout in `.worktrees/<job-id>`. Neither belongs in the repo. Everything you
 copied in step 1 does: the skill in `.claude/skills/factory/`, the agents in
 `.claude/agents/` and the rest of `factory/` are part of the project and get
@@ -143,7 +178,8 @@ gh api repos/{owner}/{repo}/labels -f name=factory:needs-human -f color=D93F0B -
 1. In the project root, on the current branch, `bash factory/checks.sh` exits 0.
    If it fails there, the factory can never pass a job: fix the
    script (not the project) or tell the user what's broken.
-2. `factory/bin/job queue` runs without an error.
+2. With `FACTORY_DATABASE_URL` set, `factory/bin/job queue` runs without an
+   error.
 3. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
    `description`, `tools`, `model`, `effort` on intake, and `hooks` on the builder. Claude Code
    ignores unknown keys without a warning, so a typo silently changes behaviour.

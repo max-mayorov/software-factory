@@ -26,8 +26,18 @@ and dashboard, fills `factory/checks.sh` with your project's real test, lint,
 typecheck and build commands, tailors the reviewers to your stack, creates the
 GitHub labels, and checks that `checks.sh` passes on `main`.
 
-You need Claude Code 2.1.257 or later, `python3`, and an authenticated
-[`gh`](https://cli.github.com/) that can push to the repo.
+You need Claude Code 2.1.257 or later, `python3`, an authenticated
+[`gh`](https://cli.github.com/) that can push to the repo, and a Postgres
+database for job state.
+
+Job state lives in Postgres. Start the bundled one, point the scripts at it and
+install psycopg (the scripts find it in `.venv/`):
+
+```bash
+docker compose up -d
+export FACTORY_DATABASE_URL=postgresql://factory:factory@localhost:5432/factory
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
 
 ## The loop
 
@@ -53,8 +63,9 @@ approver (opus) ── APPROVE  → sync with main, gate again, the REST merge A
 ```
 
 One Claude Code session orchestrates every job, `concurrency` at a time
-(default 3). Each job gets its own git worktree and branch. All state lives in
-`factory/jobs/`, so if the session dies, `/factory run` picks every job back up.
+(default 3). Each job gets its own git worktree and branch. Job state lives in
+Postgres and the agents' files in `factory/jobs/`, so if the session dies,
+`/factory run` picks every job back up.
 
 ## Commands
 
@@ -103,11 +114,15 @@ you a copy when you [sign up to my newsletter](https://zazencodes.com/newsletter
 factory/
   config.json                 concurrency, rounds, labels, routing, protected paths, prices
   checks.sh                   your repo's checks (the installer fills it in)
-  bin/job                     the only writer of job.json; refuses illegal moves; merges
+  bin/job                     the only writer of job state; refuses illegal moves; merges
+  bin/jobstore.py             job state in Postgres, shared by bin/job and bin/dashboard
   bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
   bin/route                   risk + surfaces → the job's reviewers and models
+  bin/dashboard               serves the board and /api/jobs on 127.0.0.1
   dashboard.html              the board
 examples/jobs/                finished jobs from a real run
+docker-compose.yml            local Postgres for job state
+requirements.txt              psycopg, the scripts' one dependency
 INSTALL.md                    instructions for the installing agent
 DESIGN.md                     how it works and why
 ```
@@ -118,14 +133,16 @@ DESIGN.md                     how it works and why
 ## Dashboard
 
 ```bash
-cd factory && python3 -m http.server
+factory/bin/dashboard
 ```
 
-Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
+Open <http://localhost:8000/dashboard.html>. The server reads job state from
+the database in `FACTORY_DATABASE_URL` and listens on 127.0.0.1 only
+(`--port N` to change the port). Each job is a card with its issue
 and PR, a row of gate and review chips per round, its risk, cost and
 time. Click a card to read every file the job wrote; each one opens with a
 short summary of what happened in that step. To see the example
-jobs, copy `examples/jobs/` to `factory/jobs/` first.
+jobs, copy `examples/jobs/` to `factory/jobs/`, then run `factory/bin/job import`.
 
 Cost is the API-equivalent price of each job's agents, read from Claude Code's
 transcripts. On a subscription plan it shows where the spend goes, not what

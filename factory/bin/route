@@ -3,9 +3,9 @@
 
 Usage: route <job-id>
 
-Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
-config.json's `routing` and `surface_reviewers` tables, and records the result
-in job.json with `job agents`. Prints the agent set.
+Reads `risk` and `surfaces` from intake.md (through `job sync` and `job show`),
+looks them up in config.json's `routing` and `surface_reviewers` tables, and
+records the result in the job's state with `job agents`. Prints the agent set.
 """
 
 import json
@@ -30,7 +30,10 @@ def main(argv):
     res = subprocess.run([job_bin, "sync", job_id], capture_output=True, text=True)
     if res.returncode != 0:
         die(res.stderr.strip())
-    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    res = subprocess.run([job_bin, "show", job_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    job = json.loads(res.stdout)
     intake = job["intake"] or die(f"{job_id} has no intake.md")
     risk = CONFIG["routing"].get(intake["risk"]) or die(
         f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(CONFIG['routing'])})")

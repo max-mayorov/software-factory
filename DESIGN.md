@@ -21,8 +21,9 @@ skim a job on the dashboard and read the detail only where it matters.
 | Queue | GitHub issues labeled `factory` | What to build. Anyone can file an issue; only people with triage or write access can label it. |
 | Orchestrator | `.claude/skills/factory/SKILL.md` | The session that runs `/factory`. Starts jobs, spawns agents, calls the scripts. Writes nothing itself. |
 | Agents | `.claude/agents/*.md` | One file per role. Each reads files, writes exactly one file, and replies with one line. |
-| State | `factory/jobs/<job-id>/` | `job.json` plus every agent's file. Gitignored, local to the machine running the factory. |
-| Spine | `factory/bin/job`, `gate`, `route` | Deterministic. `job` is the only writer of `job.json` and refuses illegal moves. |
+| State | Postgres (`FACTORY_DATABASE_URL`), `factory/jobs/<job-id>/` | Job state is a row per job in Postgres's `factory_jobs` table. Every agent's file stays in `factory/jobs/<job-id>/`, gitignored and local to the machine running the factory. |
+| Spine | `factory/bin/job`, `gate`, `route` | Deterministic. `job` is the only writer of job state and refuses illegal moves. `gate` and `route` read state through `job show`. |
+| Dashboard | `factory/bin/dashboard` | Serves `dashboard.html`, `/api/jobs` (job state from Postgres) and the files under `factory/jobs/`, on 127.0.0.1 only. |
 | Checks | `factory/checks.sh` | The repo's test, lint, typecheck and build commands. The only repo-specific script. |
 | Exit | the PR | Every job ends as a PR that closes its issue. Merging it is the approval. |
 
@@ -40,7 +41,7 @@ approver (opus)    → APPROVE: sync origin/main, gate, the REST merge API
                      ESCALATE: PR ready, decision as PR comment, label factory:needs-human
 ```
 
-`stage` in `job.json` is one of `intake`, `needs-info`, `spec`, `build`,
+A job's `stage` (in its state, `factory/bin/job show <id>`) is one of `intake`, `needs-info`, `spec`, `build`,
 `gate`, `review`, `approve`, `merging`, `needs-human`, `merged`, `rejected`.
 The legal moves are in `TRANSITIONS` at the top of `factory/bin/job`.
 
@@ -110,9 +111,14 @@ the builder as `feedback-<k>.md` and the job runs another round. To drop a
 job that waits on you or on its author, tell the factory to reject it: the
 reason goes on the issue, its PR closes, and the job moves to Done.
 
-**State is files, so runs resume.** Every fact the orchestrator needs is in
-`factory/jobs/`. If the session dies or compacts, a fresh `/factory run` reads
-the queue and resumes every job from its stage.
+**State is in Postgres and files, so runs resume.** Every fact the orchestrator
+needs is in the job's row in Postgres or in its files in `factory/jobs/`. If the
+session dies or compacts, a fresh `/factory run` reads the queue and resumes
+every job from its stage. `factory/bin/job` takes a per-job Postgres advisory
+lock when it loads a job to change it and holds it until it exits, so two
+commands can't both change the same job. Reads (`job show`, `job summary`,
+`job queue`, the dashboard) take no lock, so `job merge` can run the gate while
+it holds the lock.
 
 **Cost is measured per job.** Claude Code writes each subagent's transcript,
 with model and token counts per message, to
