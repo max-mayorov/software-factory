@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The only writer of factory/jobs/<job-id>/job.json.
+"""The only writer of job state, a row per job in Postgres (see jobstore.py).
 
 Every stage change goes through `advance`, which checks the files that justify
 it and refuses anything else. GitHub side effects that belong to a transition
@@ -16,11 +16,14 @@ Usage:
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
+  job show <job>                 print the job's state as JSON, without locking it
+  job import [<dir>]             add the jobs in <dir>/*/job.json (default factory/jobs/) that aren't stored yet
+  job delete <job>               forget a rejected job so its issue can be retried; keeps its folder
 
-<job> is a job id (004-dark-mode) or an issue number (12).
+<job> is a job id (004-dark-mode) or an issue number (12). The database is
+FACTORY_DATABASE_URL, or the PG* variables when it isn't set.
 """
 
-import fcntl
 import json
 import os
 import re
@@ -29,6 +32,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote as quote_url
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jobstore
 
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
@@ -138,38 +144,39 @@ def operator():
     return _operator
 
 
-# ---- Job files -------------------------------------------------------------
+# ---- Job state and files ---------------------------------------------------
 
 
 def job_dir(job_id):
     return JOBS / job_id
 
 
-_locks = {}
+_conn = None
+
+
+def db():
+    """This process's connection. Job locks live on it until the process exits."""
+    global _conn
+    if _conn is None:
+        _conn = jobstore.connect()
+    return _conn
 
 
 def load(job_id):
     """Read a job, holding its lock until this process exits."""
-    path = job_dir(job_id) / "job.json"
-    if not path.exists():
+    job = jobstore.load(db(), job_id)
+    if job is None:
         die(f"no job {job_id}")
-    if job_id not in _locks:
-        _locks[job_id] = open(job_dir(job_id) / ".lock", "w")
-        fcntl.flock(_locks[job_id], fcntl.LOCK_EX)
-    return json.loads(path.read_text())
+    return job
 
 
 def save(job):
-    path = job_dir(job["id"]) / "job.json"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(job, indent=2) + "\n")
-    tmp.replace(path)
+    jobstore.save(db(), job)
 
 
 def all_jobs():
-    if not JOBS.exists():
-        return []
-    return [load(p.name) for p in sorted(JOBS.iterdir()) if (p / "job.json").exists()]
+    """Every job, without locking any. Re-`load` a job before saving it."""
+    return jobstore.all_jobs(db())
 
 
 def running(jobs):
@@ -183,13 +190,19 @@ def require_slot(job_id):
             f"concurrency {CONCURRENCY} reached; running: {', '.join(busy)}")
 
 
-def resolve(arg):
+def find(arg):
+    """A job by id or issue number, without locking it."""
     if arg.isdigit():
         matches = [j for j in all_jobs() if j["issue"] == int(arg)]
         if not matches:
             die(f"no job for issue #{arg}")
         return matches[0]
-    return load(arg)
+    return jobstore.get(db(), arg) or die(f"no job {arg}")
+
+
+def resolve(arg):
+    """A job by id or issue number, under its lock."""
+    return load(find(arg)["id"] if arg.isdigit() else arg)
 
 
 def first_line(path):
@@ -585,7 +598,8 @@ def cmd_create(number):
     if LABELS["queue"] not in {l["name"] for l in issue["labels"]}:
         die(f"issue #{number} isn't labeled {LABELS['queue']}")
     JOBS.mkdir(parents=True, exist_ok=True)
-    numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
+    ids = [j["id"] for j in all_jobs()] + [p.name for p in JOBS.iterdir()]
+    numbers = [int(i.split("-")[0]) for i in ids if i[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
     job_dir(job_id).mkdir()
     job = {
@@ -598,7 +612,8 @@ def cmd_create(number):
         "cost_usd": 0.0, "started": now(), "ended": None,
     }
     write_issue_md(job)
-    save(job)
+    if not jobstore.insert(db(), job):
+        die(f"job {job_id} already exists")
     print(job_id)
 
 
@@ -607,9 +622,11 @@ def cmd_queue():
     concurrency slots; the rest show as `hold` until a running job finishes."""
     jobs = {j["issue"]: j for j in all_jobs()}
     # A job is done once its PR is merged on GitHub, which also closes the issue.
-    for j in jobs.values():
+    for n, j in list(jobs.items()):
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
-            save(advance(sync(j), "merged"))
+            jobs[n] = load(j["id"])
+            if jobs[n]["stage"] not in TERMINAL:
+                save(advance(sync(jobs[n]), "merged"))
     # The issues endpoint lists PRs too; keep only issues.
     issues = [i for i in api_pages(f"{REPO_PATH}/issues?state=open&labels={quote_url(LABELS['queue'], safe='')}")
               if "pull_request" not in i]
@@ -629,7 +646,7 @@ def cmd_queue():
             other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
                                if j["pr"] else "give feedback"))
         elif j["stage"] == "rejected":
-            other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
+            other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; factory/bin/job delete {j['id']} to retry"))
         elif j["stage"] == "merged":
             other_rows.append(("skip", n, j["id"], j["stage"], "merged"))
         else:
@@ -717,6 +734,27 @@ def cmd_agents(job, spec):
     save(job)
 
 
+def cmd_import(directory):
+    imported = skipped = 0
+    for path in sorted(directory.glob("*/job.json")):
+        try:
+            job = json.loads(path.read_text())
+        except ValueError as e:
+            die(f"{path}: {e}")
+        if jobstore.insert(db(), job):
+            imported += 1
+        else:
+            skipped += 1
+    print(f"imported {imported}, skipped {skipped}")
+
+
+def cmd_delete(job):
+    if job["stage"] != "rejected":
+        die(f"{job['id']} is in {job['stage']}, not rejected")
+    jobstore.delete(db(), job["id"])
+    print(f"{job['id']}: deleted; factory/jobs/{job['id']}/ is kept")
+
+
 def elapsed(job):
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
     end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
@@ -725,7 +763,7 @@ def elapsed(job):
 
 
 def cmd_summary(args):
-    jobs = [resolve(a) for a in args] if args else all_jobs()
+    jobs = [find(a) for a in args] if args else all_jobs()
     rows = [("job", "issue", "stage", "round", "pr", "cost", "time")]
     for j in jobs:
         sync(j)  # for display only; the orchestrator owns the saved state
@@ -766,9 +804,15 @@ def main(argv):
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
         elif cmd == "summary":
             cmd_summary(args)
+        elif cmd == "show" and len(args) == 1:
+            print(json.dumps(find(args[0]), indent=2))
+        elif cmd == "import" and len(args) <= 1:
+            cmd_import(Path(args[0]) if args else JOBS)
+        elif cmd == "delete" and len(args) == 1:
+            cmd_delete(resolve(args[0]))
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
-    except Refused as e:
+    except (Refused, jobstore.StoreError) as e:
         die(str(e))
 
 

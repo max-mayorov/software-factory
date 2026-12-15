@@ -52,6 +52,15 @@ def protected_changes(worktree):
     return hits
 
 
+def load(job_id):
+    """The job's state from `job show`, which takes no lock: `job merge` holds
+    the job's lock while it runs the gate."""
+    res = subprocess.run([str(FACTORY / "bin" / "job"), "show", job_id], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    return json.loads(res.stdout)
+
+
 def run_checks(worktree):
     start = time.monotonic()
     res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, capture_output=True, text=True)
@@ -59,7 +68,7 @@ def run_checks(worktree):
 
 
 def gate(job_id, merge):
-    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    job = load(job_id)
     worktree = job["worktree"]
     if job["round"] < 1:
         die(f"{job_id} hasn't started a build round")
@@ -96,7 +105,7 @@ def hook():
         content = json.loads(f.readline())["message"]["content"]
     prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
     job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
-    job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
+    job = load(job_id)
     code, log, _ = run_checks(job["worktree"])
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])

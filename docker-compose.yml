@@ -1,0 +1,17 @@
+# Local Postgres for the factory's job state:
+#   docker compose up -d
+#   export FACTORY_DATABASE_URL=postgresql://factory:factory@localhost:5432/factory
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_PASSWORD: factory
+      POSTGRES_DB: factory
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - factory-pgdata:/var/lib/postgresql/data
+
+volumes:
+  factory-pgdata:
