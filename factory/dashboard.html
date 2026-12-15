@@ -310,7 +310,12 @@ let openText = null
 
 async function fetchText(url) {
   const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
+  if (!res.ok) {
+    // factory/bin/dashboard explains server errors (e.g. no database) in one plain-text line.
+    const reason = (res.headers.get('Content-Type') || '').startsWith('text/plain')
+      ? (await res.text()).trim().split('\n')[0] : ''
+    throw new Error(reason ? `${url}: ${reason}` : `${url}: HTTP ${res.status}`)
+  }
   return res.text()
 }
 
